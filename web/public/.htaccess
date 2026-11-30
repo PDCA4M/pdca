@@ -1,0 +1,9 @@
+# SPA fallback for Apache/LiteSpeed (e.g. Hostinger) when the build is uploaded to public_html/v3
+<IfModule mod_rewrite.c>
+  RewriteEngine On
+  RewriteBase /v3/
+  RewriteRule ^index\.html$ - [L]
+  RewriteCond %{REQUEST_FILENAME} !-f
+  RewriteCond %{REQUEST_FILENAME} !-d
+  RewriteRule . /v3/index.html [L]
+</IfModule>
