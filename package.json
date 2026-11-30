@@ -4,12 +4,15 @@
   "private": true,
   "type": "module",
   "description": "pdca.in v3: multi-organisation CRM, regulatory, quality, production, QC, inventory and IT support",
-  "engines": { "node": ">=20" },
+  "engines": {
+    "node": ">=20"
+  },
   "scripts": {
-    "install:all": "npm ci --prefix api && npm ci --prefix web",
+    "install:all": "npm ci --prefix api --omit=dev && npm ci --prefix web --include=dev",
     "build": "npm run build --prefix web",
     "start": "node api/src/index.js",
     "seed": "npm run seed --prefix api",
-    "test": "npm test --prefix api"
+    "test": "npm test --prefix api",
+    "postinstall": "npm run install:all"
   }
 }
