@@ -8,6 +8,7 @@ import { logAction } from '../audit.js';
 import { fail } from '../errors.js';
 
 // Organisation administration: users, roles & permissions, menu, templates, audit trail.
+// Every query filters by the caller's organisation (req.org.id).
 const r = Router();
 r.use(requireOrg);
 
@@ -24,12 +25,13 @@ r.get('/users', async (req, res) => {
 
 async function checkUserRefs(req, b) {
   if (b.role_id) {
-    const ok = await tx(req.ctx, async (c) => (await c.query('SELECT 1 FROM roles WHERE id = $1', [b.role_id])).rowCount);
+    const ok = await tx(req.ctx, async (c) =>
+      (await c.query('SELECT 1 FROM roles WHERE id = $1 AND org_id = $2', [b.role_id, req.org.id])).rowCount);
     if (!ok) fail(400, 'Role not found');
   }
   if (b.customer_id) {
     const ok = await tx(req.ctx, async (c) =>
-      (await c.query(`SELECT 1 FROM records WHERE id = $1 AND collection = 'customers'`, [b.customer_id])).rowCount);
+      (await c.query(`SELECT 1 FROM records WHERE id = $1 AND org_id = $2 AND collection = 'customers'`, [b.customer_id, req.org.id])).rowCount);
     if (!ok) fail(400, 'Customer not found');
   }
 }
@@ -40,20 +42,21 @@ r.post('/users', requirePerm('users', 'create'), async (req, res) => {
   if (!ORG_TYPES.includes(b.user_type)) fail(400, 'Login type must be admin, manager, employee or customer');
   if (b.user_type === 'admin' && !['admin', 'super_admin'].includes(req.user.user_type)) fail(403, 'Only an admin can create another admin');
   if (b.user_type === 'customer' && !b.customer_id) fail(400, 'Pick the customer this login belongs to');
-  const count = (await query('SELECT count(*)::int AS n FROM users WHERE org_id = $1 AND active AND user_type <> $2', [req.org.id, 'customer'])).rows[0].n;
+  const count = (await query('SELECT count(*) AS n FROM users WHERE org_id = $1 AND active AND user_type <> $2', [req.org.id, 'customer'])).rows[0].n;
   if (b.user_type !== 'customer' && count >= req.org.user_limit) fail(403, `Your plan allows ${req.org.user_limit} staff logins. Please contact support to add more.`);
   await checkUserRefs(req, b);
   const password = tempPassword();
   try {
-    const u = (await query(
+    const { insertId } = await query(
       `INSERT INTO users (org_id, user_type, role_id, customer_id, name, email, phone, employee_code, password_hash)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING ${USER_COLS}`,
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
       [req.org.id, b.user_type, b.role_id || null, b.user_type === 'customer' ? b.customer_id : null,
-        b.name, String(b.email).trim(), b.phone || null, b.employee_code || null, await hash(password)])).rows[0];
+        b.name, String(b.email).trim(), b.phone || null, b.employee_code || null, await hash(password)]);
+    const u = (await query(`SELECT ${USER_COLS} FROM users WHERE id = $1`, [insertId])).rows[0];
     await tx(req.ctx, (c) => logAction(c, req, 'create', 'users', u.id, { name: u.name, email: u.email, user_type: u.user_type }));
     res.status(201).json({ ...u, temp_password: password });
   } catch (e) {
-    if (e.code === '23505') fail(409, 'That email already has a login');
+    if (e.code === 'ER_DUP_ENTRY') fail(409, 'That email already has a login');
     throw e;
   }
 });
@@ -75,8 +78,9 @@ r.put('/users/:id', requirePerm('users', 'edit'), async (req, res) => {
   let password;
   if (b.reset_password) { password = tempPassword(); add('password_hash', await hash(password)); add('must_change', true); }
   if (!sets.length) fail(400, 'No fields given');
-  params.push(target.id);
-  const u = (await query(`UPDATE users SET ${sets.join(', ')} WHERE id = $${params.length} RETURNING ${USER_COLS}`, params)).rows[0];
+  params.push(target.id, req.org.id);
+  await query(`UPDATE users SET ${sets.join(', ')} WHERE id = $${params.length - 1} AND org_id = $${params.length}`, params);
+  const u = (await query(`SELECT ${USER_COLS} FROM users WHERE id = $1`, [target.id])).rows[0];
   await tx(req.ctx, (c) => logAction(c, req, b.reset_password ? 'reset_password' : 'update', 'users', u.id,
     { ...b, reset_password: undefined }));
   res.json({ ...u, ...(password ? { temp_password: password } : {}) });
@@ -93,45 +97,49 @@ const cleanPerms = (p) => {
   }
   return out;
 };
+const getRole = async (c, req, id) => (await c.query('SELECT * FROM roles WHERE id = $1 AND org_id = $2', [id, req.org.id])).rows[0];
 
 r.get('/roles', async (req, res) => {
   res.json(await tx(req.ctx, async (c) => (await c.query(
-    `SELECT r.*, (SELECT count(*) FROM users u WHERE u.role_id = r.id)::int AS user_count FROM roles r ORDER BY r.name`)).rows));
+    `SELECT r.*, (SELECT count(*) FROM users u WHERE u.role_id = r.id) AS user_count
+     FROM roles r WHERE r.org_id = $1 ORDER BY r.name`, [req.org.id])).rows));
 });
 
 r.post('/roles', requirePerm('roles', 'create'), async (req, res) => {
   const { name, description, responsibilities, permissions } = req.body || {};
   if (!name) fail(400, 'Role name is required');
   const row = await tx(req.ctx, async (c) => {
-    const created = (await c.query(
-      'INSERT INTO roles (org_id, name, description, responsibilities, permissions) VALUES ($1,$2,$3,$4,$5) RETURNING *',
-      [req.org.id, name, description || null, responsibilities || null, cleanPerms(permissions)])).rows[0];
+    const { insertId } = await c.query(
+      'INSERT INTO roles (org_id, name, description, responsibilities, permissions) VALUES ($1,$2,$3,$4,$5)',
+      [req.org.id, name, description || null, responsibilities || null, cleanPerms(permissions)]);
+    const created = await getRole(c, req, insertId);
     await logAction(c, req, 'create', 'roles', created.id, { name, permissions: created.permissions });
     return created;
-  }).catch((e) => { if (e.code === '23505') fail(409, 'A role with that name exists'); throw e; });
+  }).catch((e) => { if (e.code === 'ER_DUP_ENTRY') fail(409, 'A role with that name exists'); throw e; });
   res.status(201).json(row);
 });
 
 r.put('/roles/:id', requirePerm('roles', 'edit'), async (req, res) => {
   const b = req.body || {};
   const row = await tx(req.ctx, async (c) => {
+    if (!(await getRole(c, req, req.params.id))) fail(404, 'Not found');
     const sets = []; const params = [];
     const add = (col, v) => { params.push(v); sets.push(`${col} = $${params.length}`); };
     for (const col of ['name', 'description', 'responsibilities']) if (b[col] !== undefined) add(col, b[col] || null);
     if (b.permissions !== undefined) add('permissions', cleanPerms(b.permissions));
     if (!sets.length) fail(400, 'No fields given');
-    params.push(req.params.id);
-    const updated = (await c.query(`UPDATE roles SET ${sets.join(', ')} WHERE id = $${params.length} RETURNING *`, params)).rows[0];
-    if (!updated) fail(404, 'Not found');
+    params.push(req.params.id, req.org.id);
+    await c.query(`UPDATE roles SET ${sets.join(', ')} WHERE id = $${params.length - 1} AND org_id = $${params.length}`, params);
+    const updated = await getRole(c, req, req.params.id);
     await logAction(c, req, 'update', 'roles', updated.id, b);
     return updated;
-  });
+  }).catch((e) => { if (e.code === 'ER_DUP_ENTRY') fail(409, 'A role with that name exists'); throw e; });
   res.json(row);
 });
 
 r.delete('/roles/:id', requirePerm('roles', 'delete'), async (req, res) => {
   await tx(req.ctx, async (c) => {
-    const { rowCount } = await c.query('DELETE FROM roles WHERE id = $1', [req.params.id]);
+    const { rowCount } = await c.query('DELETE FROM roles WHERE id = $1 AND org_id = $2', [req.params.id, req.org.id]);
     if (!rowCount) fail(404, 'Not found');
     await logAction(c, req, 'delete', 'roles', Number(req.params.id), null);
   });
@@ -160,7 +168,7 @@ r.put('/menu', requirePerm('menus', 'edit'), async (req, res) => {
   const items = cleanMenu(req.body?.items);
   await tx(req.ctx, async (c) => {
     await c.query(`INSERT INTO menus (org_id, items) VALUES ($1,$2)
-      ON CONFLICT (org_id) DO UPDATE SET items = EXCLUDED.items, updated_at = now()`, [req.org.id, JSON.stringify(items)]);
+      ON DUPLICATE KEY UPDATE items = VALUES(items), updated_at = now()`, [req.org.id, items]);
     await logAction(c, req, 'update', 'menus', null, null);
   });
   res.json({ items });
@@ -180,11 +188,13 @@ const KINDS = ['quotation', 'invoice', 'purchase_order', 'test_report', 'checkli
 
 r.get('/templates', async (req, res) => {
   if (req.user.user_type === 'customer') fail(403, 'Not available to customers.');
-  const params = [];
+  const params = [req.org.id];
   let where = '';
-  if (req.query.kind) { params.push(req.query.kind); where = 'WHERE kind = $1'; }
-  res.json(await tx(req.ctx, async (c) => (await c.query(
-    `SELECT *, (org_id IS NULL) AS global FROM templates ${where} ORDER BY org_id NULLS LAST, name`, params)).rows));
+  if (req.query.kind) { params.push(req.query.kind); where = 'AND kind = $2'; }
+  const rows = await tx(req.ctx, async (c) => (await c.query(
+    `SELECT *, (org_id IS NULL) AS global FROM templates WHERE (org_id = $1 OR org_id IS NULL) ${where}
+     ORDER BY org_id IS NULL, name`, params)).rows);
+  res.json(rows.map((t) => ({ ...t, global: !!t.global })));
 });
 
 const cleanTemplate = (b, partial) => {
@@ -192,21 +202,22 @@ const cleanTemplate = (b, partial) => {
   if (b.kind !== undefined) { if (!KINDS.includes(b.kind)) fail(400, 'Unknown template kind'); t.kind = b.kind; }
   for (const col of ['name', 'description']) if (b[col] !== undefined) t[col] = b[col] || null;
   if (b.active !== undefined) t.active = !!b.active;
-  if (b.data !== undefined) { if (typeof b.data !== 'object' || Array.isArray(b.data)) fail(400, 'Template data must be an object'); t.data = b.data; }
+  if (b.data !== undefined) { if (typeof b.data !== 'object' || b.data === null || Array.isArray(b.data)) fail(400, 'Template data must be an object'); t.data = b.data; }
   if (!partial && (!t.kind || !t.name)) fail(400, 'Template kind and name are required');
+  if (!partial && t.data === undefined) t.data = {};
   return t;
 };
+const getTemplate = async (c, req, id) => (await c.query('SELECT * FROM templates WHERE id = $1 AND org_id = $2', [id, req.org.id])).rows[0];
 
 r.post('/templates', requirePerm('templates', 'create'), async (req, res) => {
   const t = cleanTemplate(req.body || {}, false);
-  // A super admin outside an organisation creates global templates (handled in platform scope).
   const row = await tx(req.ctx, async (c) => {
     const cols = ['org_id', ...Object.keys(t)];
-    const created = (await c.query(
-      `INSERT INTO templates (${cols.join(',')}) VALUES (${cols.map((_, i) => `$${i + 1}`).join(',')}) RETURNING *`,
-      [req.org.id, ...Object.values(t)])).rows[0];
-    await logAction(c, req, 'create', 'templates', created.id, { kind: t.kind, name: t.name });
-    return created;
+    const { insertId } = await c.query(
+      `INSERT INTO templates (${cols.join(',')}) VALUES (${cols.map((_, i) => `$${i + 1}`).join(',')})`,
+      [req.org.id, ...Object.values(t)]);
+    await logAction(c, req, 'create', 'templates', insertId, { kind: t.kind, name: t.name });
+    return getTemplate(c, req, insertId);
   });
   res.status(201).json(row);
 });
@@ -216,13 +227,13 @@ r.put('/templates/:id', requirePerm('templates', 'edit'), async (req, res) => {
   const cols = Object.keys(t);
   if (!cols.length) fail(400, 'No fields given');
   const row = await tx(req.ctx, async (c) => {
-    const updated = (await c.query(
+    if (!(await getTemplate(c, req, req.params.id))) fail(404, 'Not found (global templates can only be changed by the super admin)');
+    await c.query(
       `UPDATE templates SET ${cols.map((col, i) => `${col} = $${i + 1}`).join(', ')}, updated_at = now()
-       WHERE id = $${cols.length + 1} AND org_id = $${cols.length + 2} RETURNING *`,
-      [...Object.values(t), req.params.id, req.org.id])).rows[0];
-    if (!updated) fail(404, 'Not found (global templates can only be changed by the super admin)');
-    await logAction(c, req, 'update', 'templates', updated.id, t);
-    return updated;
+       WHERE id = $${cols.length + 1} AND org_id = $${cols.length + 2}`,
+      [...Object.values(t), req.params.id, req.org.id]);
+    await logAction(c, req, 'update', 'templates', Number(req.params.id), t);
+    return getTemplate(c, req, req.params.id);
   });
   res.json(row);
 });
@@ -239,12 +250,12 @@ r.delete('/templates/:id', requirePerm('templates', 'delete'), async (req, res) 
 /* ---------- audit trail ---------- */
 
 r.get('/audit', requirePerm('audit', 'view'), async (req, res) => {
-  const params = []; const where = [];
+  const params = [req.org.id]; const where = ['l.org_id = $1'];
   if (req.query.entity) { params.push(req.query.entity); where.push(`l.entity = $${params.length}`); }
   if (req.query.entity_id) { params.push(req.query.entity_id); where.push(`l.entity_id = $${params.length}`); }
   res.json(await tx(req.ctx, async (c) => (await c.query(
     `SELECT l.*, u.name AS user_name FROM audit_log l LEFT JOIN users u ON u.id = l.user_id
-     ${where.length ? 'WHERE ' + where.join(' AND ') : ''} ORDER BY l.at DESC LIMIT 500`, params)).rows));
+     WHERE ${where.join(' AND ')} ORDER BY l.at DESC, l.id DESC LIMIT 500`, params)).rows));
 });
 
 export default r;

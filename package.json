@@ -2,6 +2,7 @@
   "name": "pdca-v3",
   "version": "3.0.0",
   "private": true,
+  "type": "module",
   "description": "pdca.in v3: multi-organisation CRM, regulatory, quality, production, QC, inventory and IT support",
   "engines": { "node": ">=20" },
   "scripts": {

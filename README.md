@@ -2,7 +2,7 @@
 
 One web application for food businesses, served at **pdca.in/v3/**. It covers CRM, regulatory, quality, production, QC, inventory and PDCA improvement cycles, plus an IT support desk. Many organisations share one platform, and each organisation's data is kept separate.
 
-v3 is a fresh Node.js and PostgreSQL rebuild. It follows the data model of the current ASP.NET site (`pdca4_API_code` / `pdca4_UI_code`): clients, roles assigned to activities, service and quality templates, quality docs and audits, product templates (batch sheet, material stock, shelf life, dispatch), test reports, purchase orders, regulations and IT tickets. It also follows the earlier PFS / Smart Food Lab CRM prototypes: leads, quotations, invoices with GST and bank details, and cash flow.
+v3 is a fresh Node.js and MariaDB rebuild. It follows the data model of the current ASP.NET site (`pdca4_API_code` / `pdca4_UI_code`): clients, roles assigned to activities, service and quality templates, quality docs and audits, product templates (batch sheet, material stock, shelf life, dispatch), test reports, purchase orders, regulations and IT tickets. It also follows the earlier PFS / Smart Food Lab CRM prototypes: leads, quotations, invoices with GST and bank details, and cash flow.
 
 ## Logins and hierarchy
 
@@ -41,16 +41,17 @@ All module screens are defined in one file, [`shared/modules.js`](shared/modules
 
 ## How it is built
 
-- `api/`: Node 20+, Express 5, PostgreSQL 16. JWT bearer sign-in with bcrypt passwords, throttling of repeated wrong passwords, and temporary passwords that must be changed at first sign-in.
-- **Data isolation.** Every business row carries `org_id`. PostgreSQL row-level security is *forced*, so it applies to the app's own database user. The database itself refuses rows from another organisation, even if a query in the code forgot to filter. Note: a PostgreSQL *superuser* bypasses row-level security, so run the app as a normal database owner (Render's default user is fine).
+- `api/`: Node 20+, Express 5, MariaDB 10.6+ (MySQL 8 also works). JWT bearer sign-in with bcrypt passwords, throttling of repeated wrong passwords, and temporary passwords that must be changed at first sign-in.
+- **Data isolation.** Every business row carries `org_id`, and every query filters by the caller's organisation. As a safety net, the data layer (`api/src/db.js`) refuses to run any query on an organisation's tables that does not filter by `org_id`, unless it runs in the platform team's scope. The tests check this guard and check that one organisation cannot read or change another's records.
 - **Subscriptions.** If the super admin suspends an organisation, or its validity date passes, the organisation's users are blocked at sign-in. The staff login limit is enforced when users are added.
 - `web/`: React 19 and Vite, built with base path `/v3/`.
 - The API answers on `/api` and `/v3/api`. When `web/dist` exists, the same Node service also serves the web app at `/v3/`.
+- Tables are created on first start from `api/migrations/*.sql`.
 
 ## Run locally
 
 ```bash
-cp api/.env.example api/.env        # set DATABASE_URL, JWT_SECRET, SUPERADMIN_EMAIL/PASSWORD
+cp api/.env.example api/.env        # set DATABASE_URL (mysql://…), JWT_SECRET, SUPERADMIN_EMAIL/PASSWORD
 npm run install:all
 npm run build
 set -a; . api/.env; set +a
@@ -62,9 +63,9 @@ For front-end development, run `npm run dev --prefix web`. Vite proxies `/v3/api
 
 ## Tests
 
-`DATABASE_URL=... npm test` runs 12 API integration tests against a real, throwaway PostgreSQL database owned by a non-superuser role. They cover:
+`DATABASE_URL=mysql://... npm test` runs 12 API integration tests against a real MariaDB database. Use a throwaway database, because the tests drop every table in it first. They cover:
 
-- isolation between organisations
+- isolation between organisations, including the data-layer guard
 - role permissions
 - customer scoping
 - the staff user limit
@@ -75,12 +76,23 @@ For front-end development, run `npm run dev --prefix web`. Vite proxies `/v3/api
 - GST totals and approvals
 - the audit trail
 
-## Deploying at pdca.in/v3
+## Deploying on Hostinger at pdca.in/v3
 
-[`render.yaml`](render.yaml) creates one Render web service and one PostgreSQL database. After deploying, set `SUPERADMIN_EMAIL` and `SUPERADMIN_PASSWORD` in Render. Then make pdca.in/v3 reach the service, using one of these options:
+1. In hPanel, create a MariaDB database and user for the site.
+2. Create a **Node.js** web app for the domain, connected to this repository's `main` branch.
+   - Build command: `npm run install:all && npm run build`
+   - Start command: `npm start`
+   - Node 20 or newer
+3. Set the environment variables:
+   - `DATABASE_URL=mysql://USER:PASSWORD@127.0.0.1:3306/DBNAME`. Use `127.0.0.1`, not `localhost` and not the `srvNNNN.hstgr.io` host.
+   - `JWT_SECRET`: a long random string
+   - `SUPERADMIN_EMAIL` and `SUPERADMIN_PASSWORD`
+   - `CORS_ORIGINS=https://pdca.in`
+4. On first start the app creates its tables and the super admin. Sign in at `https://<domain>/v3/` and change the temporary password.
 
-1. **Reverse proxy (recommended):** on the server that hosts pdca.in, forward `/v3/` to the Render service. For IIS, use URL Rewrite + ARR. For nginx: `location /v3/ { proxy_pass https://pdca-v3.onrender.com/v3/; }`.
-2. **Static front end on the pdca.in host:** run `npm run build` with `VITE_API_URL=https://pdca-v3.onrender.com/api`, and upload `web/dist/*` to the `/v3` folder of the pdca.in site. For Apache or LiteSpeed, `web/public/.htaccess` handles page refreshes. Add `https://pdca.in` to `CORS_ORIGINS`.
+If pdca.in itself stays on its current server, choose one of these:
+- **Proxy:** forward `/v3/` from that server to the Hostinger Node app. For IIS, use URL Rewrite + ARR. For nginx: `location /v3/ { proxy_pass https://<node-app-domain>/v3/; }`.
+- **Static front end:** build with `VITE_API_URL=https://<node-app-domain>/api`, and upload `web/dist/*` to the `/v3` folder of pdca.in. For Apache or LiteSpeed, `web/public/.htaccess` handles page refreshes. Add `https://pdca.in` to `CORS_ORIGINS`.
 
 ## Moving data from the current site
 
