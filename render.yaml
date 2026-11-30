@@ -1,0 +1,34 @@
+# Render blueprint: one web service (API + web app at /v3) and one PostgreSQL database.
+# Render has no India region; Singapore is the closest.
+databases:
+  - name: pdca-v3-db
+    plan: basic-256mb
+    region: singapore
+    databaseName: pdca
+    user: pdca
+    postgresMajorVersion: "16"
+
+services:
+  - type: web
+    name: pdca-v3
+    runtime: node
+    plan: starter
+    region: singapore
+    buildCommand: npm run install:all && npm run build
+    startCommand: npm start
+    healthCheckPath: /api/health
+    envVars:
+      - key: NODE_ENV
+        value: production
+      - key: DATABASE_URL
+        fromDatabase:
+          name: pdca-v3-db
+          property: connectionString
+      - key: JWT_SECRET
+        generateValue: true
+      - key: SUPERADMIN_EMAIL
+        sync: false
+      - key: SUPERADMIN_PASSWORD
+        sync: false
+      - key: CORS_ORIGINS
+        value: https://pdca.in,https://www.pdca.in

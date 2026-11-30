@@ -1,0 +1,14 @@
+{
+  "name": "pdca-v3",
+  "version": "3.0.0",
+  "private": true,
+  "description": "pdca.in v3: multi-organisation CRM, regulatory, quality, production, QC, inventory and IT support",
+  "engines": { "node": ">=20" },
+  "scripts": {
+    "install:all": "npm ci --prefix api && npm ci --prefix web",
+    "build": "npm run build --prefix web",
+    "start": "node api/src/index.js",
+    "seed": "npm run seed --prefix api",
+    "test": "npm test --prefix api"
+  }
+}
