@@ -13,7 +13,7 @@ export const sign = (user) => jwt.sign({ uid: user.id }, SECRET, { expiresIn: '1
 export const PLATFORM_TYPES = ['super_admin', 'it_support'];
 
 // Loads the signed-in user, their organisation and role, and sets req.ctx
-// (the row-level-security scope) and req.perms.
+// (the organisation scope for queries) and req.perms.
 export async function requireAuth(req, _res, next) {
   const h = req.headers.authorization || '';
   const token = h.startsWith('Bearer ') ? h.slice(7) : null;
@@ -40,9 +40,9 @@ export async function requireAuth(req, _res, next) {
       }
     }
   }
-  // roles has row-level security, so read it inside the user's own organisation scope.
+  // Read the role inside the user's own organisation scope.
   const role = user.role_id && user.org_id
-    ? await tx({ orgId: user.org_id }, async (c) => (await c.query('SELECT * FROM roles WHERE id = $1', [user.role_id])).rows[0])
+    ? await tx({ orgId: user.org_id }, async (c) => (await c.query('SELECT * FROM roles WHERE id = $1 AND org_id = $2', [user.role_id, user.org_id])).rows[0])
     : null;
 
   req.user = user;

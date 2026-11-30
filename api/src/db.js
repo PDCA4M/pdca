@@ -1,39 +1,90 @@
-import pg from 'pg';
+import mysql from 'mysql2/promise';
 
-const connectionString = process.env.DATABASE_URL;
-if (!connectionString) {
-  console.error('DATABASE_URL is not set');
+const url = process.env.DATABASE_URL;
+if (!url) {
+  console.error('DATABASE_URL is not set (mysql://user:password@host:3306/database)');
   process.exit(1);
 }
 
-// DATE as 'YYYY-MM-DD' (no timezone shift), NUMERIC and BIGINT as numbers.
-pg.types.setTypeParser(1082, (v) => v);
-pg.types.setTypeParser(1700, (v) => (v === null ? null : parseFloat(v)));
-pg.types.setTypeParser(20, (v) => (v === null ? null : parseInt(v, 10)));
+// Tables whose rows belong to one organisation. Every query on them inside an
+// organisation scope must filter by org_id; see guard() below.
+const TENANT_TABLES = ['roles', 'menus', 'templates', 'activities', 'records', 'counters', 'tickets', 'ticket_comments', 'audit_log'];
+const TENANT_RE = new RegExp(`\\b(${TENANT_TABLES.join('|')})\\b`, 'i');
+const JSON_COLS = new Set(['data', 'permissions', 'items', 'modules']);
 
-const ssl = /localhost|127\.0\.0\.1|\/tmp/.test(connectionString) || process.env.PGSSL === 'off'
-  ? false : { rejectUnauthorized: false };
+const opts = {
+  uri: url,
+  connectionLimit: 10,
+  timezone: 'Z',
+  dateStrings: ['DATE'],
+  decimalNumbers: true,
+  supportBigNumbers: true,
+  charset: 'utf8mb4',
+  // TINYINT(1) columns are booleans.
+  typeCast(field, next) {
+    if (field.type === 'TINY' && field.length === 1) { const v = field.string(); return v === null ? null : v === '1'; }
+    return next();
+  },
+};
+if (process.env.DATABASE_SSL === 'true') opts.ssl = { rejectUnauthorized: false };
+export const pool = mysql.createPool(opts);
 
-export const pool = new pg.Pool({ connectionString, ssl, max: 10 });
+// $1, $2… placeholders (used across the code base) → ? with parameters in order.
+function convert(sql, params = []) {
+  const out = [];
+  const text = sql.replace(/\$(\d+)/g, (_, n) => { out.push(params[Number(n) - 1]); return '?'; });
+  return [text, out.map((v) => (v !== null && typeof v === 'object' && !(v instanceof Date) ? JSON.stringify(v) : v))];
+}
 
-// Query outside any organisation context (users, organizations tables only).
-export const query = (text, params) => pool.query(text, params);
+function parseRows(rows) {
+  if (!Array.isArray(rows)) return rows;
+  for (const r of rows) {
+    for (const k of Object.keys(r)) {
+      if (JSON_COLS.has(k) && typeof r[k] === 'string') { try { r[k] = JSON.parse(r[k]); } catch { /* leave as text */ } }
+    }
+  }
+  return rows;
+}
 
-// Run fn(client) in a transaction scoped to one organisation (row-level security),
-// or across organisations when platform is true.
-export async function tx({ orgId = null, platform = false }, fn) {
-  const c = await pool.connect();
+// Refuse a query on an organisation's tables that does not filter by org_id,
+// unless running with platform scope. This is the safety net that replaces
+// database-level row security (not available in MariaDB).
+function guard(scope, sql) {
+  if (scope.platform || !TENANT_RE.test(sql)) return;
+  if (!scope.orgId) throw new Error('Tenant table queried without an organisation scope');
+  if (!/\borg_id\b/i.test(sql)) throw new Error(`Tenant query without org_id filter: ${sql.slice(0, 120)}`);
+}
+
+function wrap(conn, scope) {
+  return {
+    orgId: scope.orgId ?? null,
+    platform: !!scope.platform,
+    async query(sql, params) {
+      guard(scope, sql);
+      const [text, values] = convert(sql, params);
+      const [res] = await conn.query(text, values);
+      if (Array.isArray(res)) return { rows: parseRows(res), rowCount: res.length };
+      return { rows: [], rowCount: res.affectedRows, insertId: res.insertId };
+    },
+  };
+}
+
+// Query outside any organisation scope: only the users and organizations tables.
+export const query = (sql, params) => wrap(pool, {}).query(sql, params);
+
+// Run fn(c) in a transaction scoped to one organisation (orgId) or across
+// organisations (platform: true).
+export async function tx(scope, fn) {
+  const conn = await pool.getConnection();
   try {
-    await c.query('BEGIN');
-    await c.query("SELECT set_config('app.org_id', $1, true), set_config('app.platform', $2, true)",
-      [orgId ? String(orgId) : '', platform ? 'on' : '']);
-    const out = await fn(c);
-    await c.query('COMMIT');
+    await conn.beginTransaction();
+    const out = await fn(wrap(conn, scope));
+    await conn.commit();
     return out;
   } catch (e) {
-    await c.query('ROLLBACK').catch(() => {});
+    await conn.rollback().catch(() => {});
     throw e;
   } finally {
-    c.release();
+    conn.release();
   }
 }

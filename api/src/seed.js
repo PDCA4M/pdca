@@ -1,10 +1,11 @@
 import { fileURLToPath } from 'node:url';
 import { pool, query, tx } from './db.js';
 import { hash } from './passwords.js';
+import { modules } from '../../shared/modules.js';
 
 // Creates the first super admin from SUPERADMIN_EMAIL / SUPERADMIN_PASSWORD when the platform has none.
 export async function ensureSuperAdmin() {
-  const { rows } = await query(`SELECT count(*)::int AS n FROM users WHERE user_type = 'super_admin'`);
+  const { rows } = await query(`SELECT count(*) AS n FROM users WHERE user_type = 'super_admin'`);
   if (rows[0].n > 0) return;
   const email = process.env.SUPERADMIN_EMAIL;
   const password = process.env.SUPERADMIN_PASSWORD;
@@ -23,15 +24,16 @@ export async function ensureSuperAdmin() {
 export async function seedDemo() {
   await ensureSuperAdmin();
   if ((await query(`SELECT 1 FROM organizations WHERE code = 'DEMO'`)).rowCount) { console.log('Demo org exists'); return; }
-  const org = (await query(
-    `INSERT INTO organizations (code, name, industry, city, state, valid_until) VALUES
-     ('DEMO','Demo Foods Pvt Ltd','Dairy & bakery','Hyderabad','Telangana', CURRENT_DATE + 365) RETURNING *`)).rows[0];
+  const { insertId: orgId } = await query(
+    `INSERT INTO organizations (code, name, industry, city, state, modules, valid_until) VALUES
+     ('DEMO','Demo Foods Pvt Ltd','Dairy & bakery','Hyderabad','Telangana', $1, CURRENT_DATE + INTERVAL 365 DAY)`, [Object.keys(modules)]);
+  const org = (await query('SELECT * FROM organizations WHERE id = $1', [orgId])).rows[0];
   const pw = await hash('Demo@12345');
   const ctx = { orgId: org.id };
   await tx(ctx, async (c) => {
     const role = async (name, responsibilities, permissions) => (await c.query(
-      'INSERT INTO roles (org_id, name, responsibilities, permissions) VALUES ($1,$2,$3,$4) RETURNING id',
-      [org.id, name, responsibilities, permissions])).rows[0].id;
+      'INSERT INTO roles (org_id, name, responsibilities, permissions) VALUES ($1,$2,$3,$4)',
+      [org.id, name, responsibilities, permissions])).insertId;
     const rw = ['view', 'create', 'edit'];
     const qaRole = await role('QA executive', 'Raise and investigate NCs, run CAPA, maintain SOPs, internal audits.',
       { nonconformances: rw, capas: rw, complaints: rw, audits: rw, documents: rw, trainings: rw, reviews: ['view'], tests: ['view'], reports: ['view'] });
@@ -42,7 +44,7 @@ export async function seedDemo() {
 
     const user = async (type, name, email, roleId = null, customerId = null) => (await c.query(
       `INSERT INTO users (org_id, user_type, role_id, customer_id, name, email, password_hash, must_change)
-       VALUES ($1,$2,$3,$4,$5,$6,$7,false) RETURNING id`, [org.id, type, roleId, customerId, name, email, pw])).rows[0].id;
+       VALUES ($1,$2,$3,$4,$5,$6,$7,false)`, [org.id, type, roleId, customerId, name, email, pw])).insertId;
     const admin = await user('admin', 'Demo Admin', 'admin@demo.pdca.in');
     const manager = await user('manager', 'Quality Manager', 'manager@demo.pdca.in');
     const qa = await user('employee', 'QA Executive', 'qa@demo.pdca.in', qaRole);
@@ -50,8 +52,8 @@ export async function seedDemo() {
     await user('employee', 'Sales Executive', 'sales@demo.pdca.in', salesRole);
 
     const rec = async (collection, data) => (await c.query(
-      'INSERT INTO records (org_id, collection, data, created_by, updated_by) VALUES ($1,$2,$3,$4,$4) RETURNING id',
-      [org.id, collection, data, admin])).rows[0].id;
+      'INSERT INTO records (org_id, collection, data, created_by, updated_by) VALUES ($1,$2,$3,$4,$4)',
+      [org.id, collection, data, admin])).insertId;
     const cust = await rec('customers', { name: 'Fresh Foods Ltd', contact_person: 'John Doe', mobile: '+91 98765 43210', email: 'john@freshfoods.example', city: 'Mumbai', status: 'active', gstin: '27AAAAA0000A1Z5' });
     await rec('customers', { name: 'Vegan Delights', contact_person: 'Alice White', city: 'Bengaluru', status: 'active' });
     await user('customer', 'John Doe (Fresh Foods)', 'customer@demo.pdca.in', null, cust);
@@ -79,7 +81,7 @@ export async function seedDemo() {
 
     await c.query(`INSERT INTO activities (org_id, title, screen, role_id, frequency, due_date, created_by) VALUES
       ($1,'Daily CCP verification sign-off','batches',$2,'daily',CURRENT_DATE,$4),
-      ($1,'Monthly internal audit of one area','audits',$3,'monthly',CURRENT_DATE + 7,$4)`, [org.id, prodRole, qaRole, admin]);
+      ($1,'Monthly internal audit of one area','audits',$3,'monthly',CURRENT_DATE + INTERVAL 7 DAY,$4)`, [org.id, prodRole, qaRole, admin]);
     await c.query(`INSERT INTO templates (org_id, kind, name, description, data) VALUES
       ($1,'quotation','Smart Food Lab quotation','Standard quotation letterhead',$2)`, [org.id, {
       company_name: 'Smart Food Lab Solutions', address: '45 Science Tech Park, Bangalore - 560001', phone: '+91 88888 99999',

@@ -1,6 +1,5 @@
-// Integration tests against a real PostgreSQL database.
-// DATABASE_URL must point at a throwaway database owned by a NON-superuser role
-// (superusers bypass row-level security, which these tests check).
+// Integration tests against a real MariaDB (or MySQL 8) database.
+// DATABASE_URL must point at a THROWAWAY database: every table in it is dropped first.
 import { test, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 
@@ -32,7 +31,10 @@ async function login(who, email, password) {
 
 const orgs = {};
 before(async () => {
-  await pool.query('DROP SCHEMA public CASCADE; CREATE SCHEMA public;');
+  const [tables] = await pool.query('SHOW TABLES');
+  await pool.query('SET FOREIGN_KEY_CHECKS = 0');
+  for (const t of tables) await pool.query(`DROP TABLE \`${Object.values(t)[0]}\``);
+  await pool.query('SET FOREIGN_KEY_CHECKS = 1');
   await migrate();
   await ensureSuperAdmin();
   server = createApp().listen(0);
@@ -59,7 +61,7 @@ test('health and auth basics', async () => {
   assert.ok(me.body.perms.users.includes('delete'));
 });
 
-test('organisations are isolated from each other (row-level security)', async () => {
+test('organisations are isolated from each other', async () => {
   const a = await call('POST', '/records/customers', { name: 'Only in ACME' }, 'ACME_admin');
   assert.equal(a.status, 201);
   assert.equal((await call('GET', '/records/customers', null, 'BETA_admin')).body.length, 0);
@@ -67,9 +69,9 @@ test('organisations are isolated from each other (row-level security)', async ()
   assert.equal((await call('PUT', `/records/customers/${a.body.id}`, { name: 'hijack' }, 'BETA_admin')).status, 404);
   // A record in BETA cannot reference ACME's customer.
   assert.equal((await call('POST', '/records/requests', { service_type: 'x', customer_id: a.body.id }, 'BETA_admin')).status, 400);
-  // Even a raw query without org context sees nothing.
-  const raw = await tx({}, (c) => c.query('SELECT count(*)::int AS n FROM records'));
-  assert.equal(raw.rows[0].n, 0);
+  // The data layer refuses tenant queries that are not scoped to an organisation.
+  await assert.rejects(tx({}, (c) => c.query('SELECT count(*) AS n FROM records')), /without an organisation scope/);
+  await assert.rejects(tx({ orgId: orgs.ACME.id }, (c) => c.query('SELECT * FROM records')), /without org_id filter/);
 });
 
 test('validation, auto numbers, GST totals and approvals', async () => {
